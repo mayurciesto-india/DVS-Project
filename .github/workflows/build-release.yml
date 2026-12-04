@@ -1,0 +1,108 @@
+
+name: Build Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Enter the merged and approved UAT PR number"
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  build-release:
+    name: Validate and Build Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate Approved UAT PR
+        id: validate-pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          PR=$(gh pr view "$PR_NUMBER" \
+            --json number,state,isDraft,baseRefName,mergedAt,mergeCommit,labels)
+
+          STATE=$(echo "$PR" | jq -r '.state')
+          BASE=$(echo "$PR" | jq -r '.baseRefName')
+          MERGED_AT=$(echo "$PR" | jq -r '.mergedAt')
+          IS_DRAFT=$(echo "$PR" | jq -r '.isDraft')
+          MERGE_SHA=$(echo "$PR" | jq -r '.mergeCommit.oid')
+          APPROVED=$(echo "$PR" | jq -r '[.labels[].name] | any(. == "approved")')
+
+          if [ "$STATE" != "MERGED" ]; then
+            echo "::error::PR #$PR_NUMBER is not merged."
+            exit 1
+          fi
+
+          if [ "$BASE" != "uat" ]; then
+            echo "::error::PR #$PR_NUMBER is not targeting UAT."
+            exit 1
+          fi
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "::error::Draft PR cannot be released."
+            exit 1
+          fi
+
+          if [ -z "$MERGED_AT" ] || [ "$MERGE_SHA" = "null" ] || [ -z "$MERGE_SHA" ]; then
+            echo "::error::PR merge information is missing."
+            exit 1
+          fi
+
+          if [ "$APPROVED" != "true" ]; then
+            echo "::error::PR #$PR_NUMBER does not have the approved label."
+            exit 1
+          fi
+
+          echo "merge_sha=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+          echo "PR #$PR_NUMBER validation successful."
+          echo "Merge commit: $MERGE_SHA"
+
+      - name: Checkout Approved UAT Commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.validate-pr.outputs.merge_sha }}
+          fetch-depth: 0
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5.12'
+          extensions: mbstring, dom, fileinfo, mysql, pdo_mysql, sqlite, pdo_sqlite, zip
+          coverage: none
+
+      - name: Install Composer Dependencies
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Run Laravel Tests
+        run: php artisan test
+
+      - name: Create Release Archive
+        run: |
+          mkdir -p release
+          git archive --format=zip HEAD -o release/release.zip
+
+      - name: Generate RC Tag
+        id: rc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="rc-$(date -u +%Y%m%d-%H%M%S)"
+
+          git tag "$VERSION"
+          git push origin "$VERSION"
+
+          echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.rc.outputs.tag }}
+          path: release/release.zip
+          retention-days: 30
